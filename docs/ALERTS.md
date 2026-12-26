@@ -1,0 +1,266 @@
+# cosmic-ext-alerts: the one notifier for calendar and task alarms
+
+One small service shows the alarms of every EDS calendar and task list as COSMIC notifications, for
+Calendar and Listastic alike. It replaces EDS's own `evolution-alarm-notify` so that each alarm
+alerts exactly once. This file records how it is built. EDS source references are to evolution-data-server
+3.56.2.
+
+## How the service gets alarms: libecal's EReminderWatcher
+
+**Chosen: `EReminderWatcher` from libecal, called through hand-written C declarations
+(`cosmic-ext-alerts/src/ffi.rs`).** The other option, EDS's D-Bus calendar views plus our own trigger
+math, was rejected. Reasons, from the EDS source:
+
+- **Snooze and dismiss state is shared only through the watcher's own formats.** The watcher keeps
+  shown-but-not-dismissed reminders in the GSettings key `reminders-past` and snoozed ones in
+  `reminders-snoozed` (`src/calendar/libecal/e-reminder-watcher.c`, `e_reminder_watcher_save_past`,
+  `e_reminder_watcher_save_snoozed`). Each entry is `e_reminder_data_to_string`: source UID, alarm
+  UID and RID, three times, then the whole component. The function is static, not API. Evolution's
+  reminders window and evolution-alarm-notify read these keys and react to changes
+  (`e_reminder_watcher_reminders_snoozed_changed_cb`). Writing them from our own code would copy a
+  private format.
+- **"Already notified" lives in each source.** After an alarm fires the watcher stores its time in the
+  source's Alarms extension as `last-notified` (`client_set_last_notification_time`). Views start at
+  that time plus one second (`client_data_start_view`), and alarms at or before it are skipped
+  (`e_reminder_watcher_objects_changed_thread`). This is what makes "past-due alarms shown once after a
+  restart" work, for every EDS client at once.
+- **Alarm times are not simple.** The watcher uses `e_cal_util_generate_alarms_for_uid_sync`:
+  recurrences, detached instances, triggers related to the end, absolute triggers, the "remind for
+  every event" default (`defall-reminder-*`), and alarms marked `ACKNOWLEDGED`.
+  A second copy of that math would drift from EDS's and alert at different times than
+  Evolution does.
+- **Dismiss writes to the calendar.** `e_reminder_watcher_dismiss_sync` calls
+  `e_cal_client_discard_alarm_sync`, which some backends use to clear the alarm on the server.
+- **`IncludeMe`** (a calendar's "no reminders" switch) is honored inside the watcher
+  (`e_reminder_watcher_filter_source_cb`), so we honor it for free.
+
+**Why hand-written declarations.** The distribution installs libecal and libedataserver
+(`libecal-2.0.so.3`, `libedataserver-1.2.so.27`) but no headers, `.pc` files or GObject
+introspection typelib for them without the development packages. The service needs about 30 functions; they are declared by
+hand from `e-reminder-watcher.h` and linked by their runtime names (`build.rs`). The service is a Rust
+binary with GLib, libecal and libedataserver as its only C dependencies.
+
+## Threads
+
+- **EDS thread** (`src/eds.rs`): runs GLib's default main loop. Owns the source registry, the watcher
+  and the GSettings object; every GLib and EDS call happens here. The control thread sends it
+  `Enable`, `Snooze`, `Dismiss` (from a card's action or an app's call) and `Restore`, waking the loop with `g_main_context_invoke`. SIGTERM and SIGINT
+  end the loop (`g_unix_signal_add`).
+- **Control thread** (`src/main.rs`): decides who alerts, turns triggered reminders into cards, posts
+  them on the session bus, and maps card actions back to reminders.
+- **Bus threads** (`src/bus.rs`): forward the notification daemon's signals and owner changes.
+
+Snooze and dismiss look the reminder up by identity (source, UID, RID, alarm UID) in the watcher's
+`dup_past` and `dup_snoozed` lists, the same comparison `e_reminder_watcher_find` makes, without the
+trigger time.
+
+**A task is snoozed as one.** A task moved while it was snoozed is in both lists once its new due time comes, with
+two times and often two RIDs (for an alarm relative to the due time the RID is that time). A snooze keeps the one
+shown last and removes the others of the task, whichever alarm they are for (`eds/held.rs`, `snooze_matching`).
+They are removed with a canceled `GCancellable`, so the calendar is not told: its alarm is that of the new due time.
+
+**Commands that arrive while the service starts wait.** A new watcher reads `reminders-snoozed` in an idle
+callback (`e_reminder_watcher_construct_idle_cb`). Before that `dup_snoozed` is empty, and a snooze would
+overwrite the stored list with its own reminder alone. The EDS thread holds each snooze and dismiss and carries
+them out, in order, in an idle callback of its own that runs right after the watcher's. They also wait while
+evolution-alarm-notify is being stopped and while the source registry cannot be reached (`Alerting::Soon`).
+An app's call waits 4 s at most, then gets an error and is not carried out later.
+
+**A dismissal waits for its calendar to open.** `e_reminder_watcher_dismiss_sync` opens a calendar that is not
+open yet with the watcher's lock held, up to 30 s with a slow server, and meanwhile no reminder is shown. So the
+service answers, hides the reminder and passes the dismissal on once the watcher has the calendar open. After
+45 s, when it stops alerting and at SIGTERM, it dismisses with a canceled `GCancellable` instead: the shared lists
+change, the calendar is not told.
+
+**A reminder dealt with is not shown.** The watcher reports a due reminder a moment after it fell due. One dismissed
+or snoozed in between is left out of the card (`State::handled`).
+
+**What EDS has dropped can still be snoozed.** `e_reminder_watcher_cleanup_past_reminders` runs at each start and
+each midnight and drops from `reminders-past` what started more than `reminders-past-days` (7) days ago. A task with
+only a due date and an alarm at a fixed time (`TRIGGER;VALUE=DATE-TIME`) has the start -1, so it goes at the first
+of these. An alarm relative to the due time, as Listastic writes it, takes the due time as its start and stays 7 days.
+- The control thread remembers each task reminder shown (`Book::note_shown`): list, UID, RID, alarm UID, the `DUE`
+  text and the occurrence's times, no title, for 30 days or until it is dismissed. At each start it adds what
+  `reminders-past` held before the watcher's cleanup.
+- After each snooze or dismissal the EDS thread reports which tasks it found (`Report::Carried`). For the others a
+  dismissal forgets what is remembered, and a snooze sends `Command::Restore`.
+- `lookup.rs` then reads the task from its list. If it is open and its `DUE` is the same, it goes into EDS's own
+  snoozed list. EDS keeps, times and returns it from there, so it cannot come twice and other EDS clients see it.
+- An app's call gets 0 for a task that is finished, gone or moved, and the error when its list does not answer in time.
+
+**A snooze that ends is checked.** EDS keeps the task as it was when it was snoozed. `lookup::show` reads it again:
+one finished, removed or moved since is dropped without a card, and a new title is shown. A list that does not answer
+within 5 s does not hold the card back. Events are not checked.
+
+## Reminder times kept on this computer (`src/kept.rs`, `src/kept_watch.rs`)
+
+Google Tasks stores no time, repeat or notify time. Listastic and Calendar keep them in Listastic's
+`eds-extras.txt` (in `LISTASTIC_DATA_DIR`'s parent, else the app's folder under the XDG data home), so EDS has no
+alarm for them. This service times them itself.
+
+- **Which lists:** enabled task lists whose backend stores no notify time (`Caps::for_backend`, so Google's).
+  `[Alarms] IncludeMe` is not read: EDS's Google module writes `false` into every task list it adds, and a kept notify
+  time is one the user set in our apps. A list that stores notify is never read here, and in a list that does not, a
+  task with a `VALARM` of its own is left to EDS's watcher.
+- **Which tasks:** open ones with a due date and a kept notify time, and the entry of each followed series.
+  `reminders-core` (`vendor/`, see `tools/sync-reminders.sh`) applies the kept fields and the series exactly as the
+  apps show them: an open copy from the server takes the entry's place, with the series' time and reminder.
+- **When:** the kept time, or the start of the day for a date alone, less the notify time. Whole days are calendar
+  days at the same time of day (the `-P1D` other lists get); hours and minutes are elapsed time.
+- **Changes:** EDS views of those lists, the registry's signals and inotify on the folder of the file. The lists
+  are read again 3 s after a change, as a program writes the file before the task. Nothing polls; alarm times are
+  timers, checked again every 30 s with the settings, so one that passed during sleep shows within that.
+- **State:** `$XDG_STATE_HOME/cosmic-ext-alerts/kept` holds, for each list, the newest alarm shown, and the shown
+  and snoozed reminders (and the shown reminders of EDS's, see above). EDS's formats for these are private, so
+  Evolution does not see these reminders. As for other alarms: an alarm at or before the newest one shown of its list never fires, a list seen for the first time
+  starts at local midnight, and an alarm missed while off is shown once unless the task was due before today.
+  Snooze and dismiss are forgotten when the task is finished, removed or due at another time.
+- Cards, their actions and the `Snooze` and `Dismiss` calls are those of any task. Nothing is written to the file
+  or to a list. With Evolution chosen as the alerter these reminders do not show at all.
+
+## A signed-out account
+
+The service follows the online accounts with `eds_calendar::health`. When one has needed a new sign-in
+for 10 seconds, it posts one card, "Google needs you to sign in again"; a click opens Online Accounts
+(`gnome-online-accounts-gtk`). The accounts told about are listed by source UID in
+`$XDG_STATE_HOME/cosmic-ext-alerts/signed-out`, so a restart does not repeat the card. An account leaves
+the list when it has worked for two minutes, or is gone: at a login Online Accounts calls every account fine
+until it has checked them. Out of reach and other errors get no card.
+
+## What the apps can call
+
+An app's own window (Listastic's Due window) acts on reminders without a card. The service owns the
+snooze and dismiss state, so the app asks it.
+
+- Bus name `io.github.prestonbrown.cosmic_ext_alerts`, object
+  `/io/github/prestonbrown/cosmic_ext_alerts`, interface `io.github.prestonbrown.CosmicExtAlerts1`.
+- `Snooze(a(ss) tasks, x until) -> u`: tasks are (source UID, task or event UID); `until` is Unix
+  seconds. Every reminder held in `reminders-past` or `reminders-snoozed` with that source and UID,
+  whatever its alarm or recurrence ID, is snoozed until then; a task comes back once.
+- `Dismiss(a(ss) tasks) -> u`: the same match, dismissed.
+- Both return how many reminders matched; a snoozed task counts once. 0 means nothing is held for those tasks, the
+  task has changed since it was shown, or this service is not the one alerting. The error `Failed` means the
+  reminders or the task could not be read within 4 s; nothing was done.
+- A call may start the service. It is answered after the service has decided who alerts and has read what the
+  last run held. A call without tasks is answered as soon as it has decided.
+- Other reminders on a shared card are not touched, and their alarms stay as they were.
+
+## What gets a card (`src/reminder.rs`)
+
+The same rules as `e_alarm_notify_process` in `evolution-alarm-notify`:
+- A completed task is dropped (dismissed) unless `notify-completed-tasks` is on.
+- Email alarms and alarms with no or an unknown ACTION are dropped. Display, audio and procedure
+  alarms get a card; a procedure alarm never runs its program.
+- An occurrence that ended before today, whose alarm was also due before today, is dropped unless
+  it comes back from a snooze or `notify-past-events` is on. EDS compares the trigger's own reference
+  time; we compare the occurrence's end, which shows a little more, never less.
+
+## Cards (`src/cards.rs`, `src/bus.rs`)
+
+- An event gets its own card: title; time span and place; "Click to open in Calendar".
+- Tasks due in the same minute share one card ("2 reminders due", up to three titles).
+- Actions: `default` (Open) first, then `snooze-N` for each snooze choice, then `dismiss`. COSMIC's
+  popup draws no buttons and a click runs the first action, so a stray click only opens the app; it
+  never dismisses or completes anything.
+- `expire_timeout` is -1: about 3 s on screen, then the daemon's history, still clickable. An expired
+  card (close reason 1) is kept so its click still works; reasons 2, 3 and 4 end it. A card that is
+  closed without an action leaves the reminder in `reminders-past`, as Evolution's window shows it.
+- Ids belong to one daemon run. Signals count only from the current owner of
+  `org.freedesktop.Notifications`, and every card is forgotten when the owner changes.
+- A reminder already on a card replaces that card (`replaces_id`) when the card holds nothing else;
+  otherwise it gets a new card and leaves the old one.
+- With no daemon on the bus, cards wait (64 at most) and are posted when one appears.
+- Hint `desktop-entry` is the app's ID; the app name is "Calendar" or "Listastic".
+
+**Open** starts the app with arguments the apps must accept:
+- `cosmic-ext-calendar --show-event SOURCE UID RID START` (RID may be empty; START is the occurrence
+  start in UTC, `2027-03-11T15:00:00Z`).
+- `cosmic-ext-listastic --show-due SOURCE UID [SOURCE UID]...`: the Due window for those tasks.
+
+## Exactly one notifier (`src/handoff.rs`)
+
+Inputs: the `alerter` setting, the user autostart file
+`~/.config/autostart/org.gnome.Evolution-alarm-notify.desktop` (missing, ours, someone else's that
+turns EDS's notifier off, someone else's that leaves it on), whether this service wrote that file
+before (`~/.local/state/cosmic-ext-alerts/override-written`), and whether
+`org.gnome.Evolution-alarm-notify` is on the bus.
+
+| Alerter | Override file | Result |
+|---|---|---|
+| COSMIC | missing, never written | write it, stop EDS's notifier, alert |
+| COSMIC | ours, or a foreign one that turns it off | alert; stop EDS's notifier if it runs |
+| COSMIC | missing after we wrote it, or a foreign one that starts it | leave it; write the `ask` file; alert only while EDS's notifier is not running |
+| Evolution | ours | remove it; do not alert |
+| Evolution | anything else | touch nothing; do not alert |
+
+- The override's `Exec` is `sh -c "case \\$XDG_CURRENT_DESKTOP in *COSMIC*) command -v cosmic-ext-alerts
+  >/dev/null && exit 0;; esac; exec /usr/libexec/evolution-data-server/evolution-alarm-notify"`. On
+  GNOME, KDE or any other desktop it starts EDS's notifier as before; on COSMIC it does so only when this
+  service is not installed, so removing our package brings EDS's notifier back at the next login. A unit
+  test splits the line with GLib's own key file and shell parsers and runs it for each case.
+- **COSMIC only.** The service exits at once, touching nothing, unless `XDG_CURRENT_DESKTOP` names
+  COSMIC. The systemd unit has `ConditionEnvironment=XDG_CURRENT_DESKTOP=COSMIC` and no `[Install]`
+  section; it is started by the COSMIC-only autostart file or by D-Bus activation.
+- Stopping: the PID of the name's owner comes from the bus; the process must be named
+  `evolution-alarm-notify` (`/proc/PID/comm`), then gets SIGTERM, which it handles
+  (`handle_term_signal`). The service starts alerting only once the name is gone. It stops it at most
+  once per run; if it comes back, the service stays quiet beside it and writes the `ask` file while it runs.
+  A change of the `alerter` setting starts that count over.
+- "Do not alert" means no watcher at all. The watcher's `set_timers_enabled(FALSE)` does not cancel a
+  timer already scheduled or the views already open, so it cannot switch alerting off at run time.
+- The decision runs at start, when EDS's notifier appears or leaves, and every 30 s (settings changes).
+- Only one copy of the service runs: it takes `io.github.prestonbrown.cosmic_ext_alerts` with
+  DoNotQueue and a second copy exits with status 0.
+
+### What the apps do
+
+- Settings, in cosmic-config's layout (`cosmic_config` with the service's ID, version 1):
+  `alerter` = `Cosmic` | `Evolution`; `snooze_minutes` = list of minutes, default `[5, 10, 15]`, at
+  most four. Times follow the COSMIC clock applet's `military_time`, or the region of the locale without it.
+- COSMIC is the default, and Calendar never asks. Its settings say who alerts (`eds_calendar::alerts::status`).
+  Saving COSMIC deletes `override-written`, so the service writes the override again.
+- `~/.local/state/cosmic-ext-alerts/ask` present: the override was removed or replaced by hand, or the
+  notifier came back after being stopped. The apps' settings say so while Evolution's notifier runs.
+- Choosing Evolution (`eds_calendar::alerts::choose`) saves the setting, then starts
+  evolution-alarm-notify (`start_evolution`) and waits for its bus name. It runs in a transient unit of the
+  user's systemd, or as a child without one: its autostart unit is generated at login from our override,
+  which starts nothing on COSMIC, and it has no D-Bus activation file. When it has not taken its name in
+  time, what was started is stopped and the setting goes back to what it was.
+- An open app asks again every 30 s while its settings show, while alerts are off, and whenever Evolution is
+  the saved choice (`Files::keeps_checking`).
+- Starting the service: `StartServiceByName("io.github.prestonbrown.cosmic_ext_alerts")` on the
+  session bus, which starts the systemd unit through the D-Bus activation file.
+
+## Packaging (`cosmic-ext-alerts/res/`)
+
+- `cosmic-ext-alerts.service`: systemd user unit, `Type=dbus`, `Restart=on-failure`,
+  `ConditionEnvironment=XDG_CURRENT_DESKTOP=COSMIC`, no `[Install]`.
+- `io.github.prestonbrown.cosmic_ext_alerts.service`: D-Bus activation, `SystemdService=` the unit.
+- `io.github.prestonbrown.cosmic_ext_alerts.desktop`: XDG autostart with `OnlyShowIn=COSMIC;` that
+  starts the unit.
+- `org.gnome.Evolution-alarm-notify.desktop`: a reference copy of the override the service writes
+  (a unit test keeps the two identical).
+
+## EDS behaviors to know
+
+- On the very first run for a calendar (no `last-notified` yet), alarms since local midnight fire.
+- An alarm added with a trigger time before its calendar's `last-notified` never fires.
+- `reminders-past` is trimmed by EDS after `reminders-past-days` days, tasks without a start sooner (see "What EDS
+  has dropped can still be snoozed"). Snoozed reminders are kept.
+
+## Tests
+
+- `cargo test -p cosmic-ext-alerts`: card text and grouping, action mapping, the reminder filter,
+  kept reminder times, settings, the override decision table and its files (temp folders only).
+- `tools/test-eds.sh test-alerts`: the real binary against a private EDS and a fake notification
+  daemon on the rig's private bus, with GSettings in a keyfile inside the rig (so state survives a
+  restart, as dconf does): past-due shown once and not after a restart; a dismissed alarm leaves
+  `reminders-past` and does not return; two events in one minute; task alarms sharing a card and
+  opening Listastic; a snooze across a restart that returns once, after the snooze; `Snooze` and
+  `Dismiss` calls for one task of a shared card, for tasks the service does not hold (0), and right
+  after a restart; a restarted
+  daemon whose ids collide with old ones; a second copy; outside COSMIC; Evolution chosen; a stand-in
+  evolution-alarm-notify stopped and replaced by the override; tasks EDS has dropped, or that change while snoozed
+  (`rig_alerts/forgotten.rs`); kept reminder times and a followed series, with one
+  of the rig's local lists standing in for a Google list (`COSMIC_EXT_ALERTS_NO_NOTIFY`, only in a build with the
+  `rig` feature).
