@@ -36,8 +36,9 @@ dpkg-query -W -f="\${Conffiles}\n" $packages | awk "NF {print \$1}" > /tmp/conff
 echo "conffiles: $(tr "\n" " " < /tmp/conffiles)"
 for f in /usr/bin/cosmic-ext-alerts \
     /usr/lib/systemd/user/cosmic-ext-alerts.service \
+    /usr/share/dbus-1/services/dev.kuiperbelt.Alerts.service \
     /usr/share/dbus-1/services/io.github.prestonbrown.cosmic_ext_alerts.service \
-    /etc/xdg/autostart/io.github.prestonbrown.cosmic_ext_alerts.desktop \
+    /etc/xdg/autostart/dev.kuiperbelt.Alerts.desktop \
     /usr/share/doc/cosmic-ext-alerts/copyright; do
     test -e "$f" || { echo "missing $f"; exit 1; }
 done
