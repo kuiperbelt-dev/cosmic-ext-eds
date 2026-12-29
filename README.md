@@ -39,7 +39,15 @@ If you'd rather not add it, download the `.deb` from the [releases page](https:/
 sudo apt install ./cosmic-ext-alerts_*_amd64.deb
 ```
 
-It's for Pop!_OS, Ubuntu 24.04 or newer, and Debian 13, on 64-bit Intel and AMD processors.
+On Fedora:
+
+```sh
+sudo curl -Lo /etc/yum.repos.d/kuiperbelt.repo \
+  https://dnf.kuiperbelt.dev/kuiperbelt.repo
+sudo dnf install cosmic-ext-alerts
+```
+
+It's for Pop!_OS, Ubuntu 24.04 or newer, Debian 13, and Fedora 44 and 45, on 64-bit Intel and AMD processors.
 
 You don't need this if you have Calendar or Listastic: their releases come with the same package. It starts when you log in, or when one of the apps opens. After `sudo apt remove cosmic-ext-alerts`, Evolution's reminders are back at the next login.
 
