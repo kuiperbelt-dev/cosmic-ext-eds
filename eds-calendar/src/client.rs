@@ -35,6 +35,39 @@ const CAL_FACTORY: (&str, &str, &str) = (
 );
 const CAL_IFACE: &str = "org.gnome.evolution.dataserver.Calendar";
 
+/// How long a list that says it is read-only gets to say otherwise: EDS says so of every one from a server until it
+/// has connected to it.
+const SETTLES: Duration = Duration::from_secs(2);
+
+/// Whether a list can be written to, or can be within `time`.
+fn writable_within(list: &Proxy<'_>, time: Duration) -> bool {
+    let began = std::time::Instant::now();
+    loop {
+        if list.get_property::<bool>("Writable").unwrap_or(true) {
+            return true;
+        }
+        if began.elapsed() >= time {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Whether the list just read can be written to. One that stays read-only is waited for once, not at every reading.
+fn seen_writable(list: &Proxy<'_>, uid: &str) -> bool {
+    static READ_ONLY: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let known = |f: &mut dyn FnMut(&mut HashSet<String>) -> bool| {
+        let mut held = READ_ONLY.lock().unwrap_or_else(|e| e.into_inner());
+        f(held.get_or_insert_default())
+    };
+    let waited = known(&mut |set| set.contains(uid));
+    let writable = writable_within(list, if waited { Duration::ZERO } else { SETTLES / 2 });
+    if !writable {
+        known(&mut |set| set.insert(uid.to_string()));
+    }
+    writable
+}
+
 type Objects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 
 /// Why a read failed: a D-Bus error name or a short word. Never EDS's own text, which can name an event.
@@ -273,7 +306,7 @@ impl Client {
         f: impl FnOnce(&Proxy<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.with_task_list(source, |list| {
-            if !list.get_property::<bool>("Writable").unwrap_or(true) {
+            if !writable_within(list, SETTLES) {
                 return Err(Error("read-only".into()));
             }
             f(list)
@@ -294,7 +327,7 @@ impl Client {
                     })
                 })
                 .collect();
-            let writable = list.get_property::<bool>("Writable").unwrap_or(true);
+            let writable = seen_writable(list, &source.uid);
             Ok(TaskRead {
                 todos,
                 writable,
@@ -346,7 +379,7 @@ impl Client {
         f: impl FnOnce(&Proxy<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.with_calendar(source, |cal| {
-            if !cal.get_property::<bool>("Writable").unwrap_or(true) {
+            if !writable_within(cal, SETTLES) {
                 return Err(Error("read-only".into()));
             }
             f(cal)
@@ -509,7 +542,7 @@ impl Client {
         );
         let objects: Result<Vec<String>, Error> =
             cal.call("GetObjectList", &(query,)).map_err(code);
-        let writable = cal.get_property::<bool>("Writable").unwrap_or(true);
+        let writable = seen_writable(&cal, &source.uid);
         let address = cal
             .get_property::<String>("CalEmailAddress")
             .unwrap_or_default();

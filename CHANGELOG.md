@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2 (2026-12-29)
+
+- Alerts builds and runs on Fedora 45.
+
 ## 0.1.1 (2026-12-28)
 
 - New ID, `dev.kuiperbelt.Alerts`. Your choice of who alerts stays, and apps not updated yet keep working.
