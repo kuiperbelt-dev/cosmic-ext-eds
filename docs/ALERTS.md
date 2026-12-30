@@ -83,6 +83,11 @@ service answers, hides the reminder and passes the dismissal on once the watcher
 45 s, when it stops alerting and at SIGTERM, it dismisses with a canceled `GCancellable` instead: the shared lists
 change, the calendar is not told.
 
+**A dismissal is kept from the calendar when it would send files.** EDS notes a dismissal in a CalDAV calendar by
+sending the whole entry, and puts the content of any file in that a `file://` attachment links to
+(`eds-calendar/src/attach.rs`). So the service reads all parts of the entry first (`eds/held.rs`, `ask_parts`). When one
+links to a file that is not EDS's own copy, or they cannot be read, the canceled `GCancellable` is used here too.
+
 **A reminder dealt with is not shown.** The watcher reports a due reminder a moment after it fell due. One dismissed
 or snoozed in between is left out of the card (`State::handled`).
 

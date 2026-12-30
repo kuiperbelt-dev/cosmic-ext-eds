@@ -30,7 +30,11 @@ build-release *args:
 build-vendored *args: vendor (build-release '--frozen --offline' args)
 
 test *args:
-    env -u WAYLAND_DISPLAY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS cargo test --workspace {{args}}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS
+    export CARGO_TARGET_DIR={{absolute_path(cargo-target-dir)}}
+    cargo test --workspace {{args}}
 
 fmt:
     cargo fmt --check

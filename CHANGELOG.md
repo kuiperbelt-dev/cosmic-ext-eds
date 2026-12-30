@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.3 (2026-12-30)
+
+- Security: an event in a shared calendar or an invitation could make the calendar service send a file of your
+  computer to the server when you answered its alert (CVE-2026-110777 in Evolution Data Server). Alerts leaves such
+  attachments out.
+
 ## 0.1.2 (2026-12-29)
 
 - Alerts builds and runs on Fedora 45.
