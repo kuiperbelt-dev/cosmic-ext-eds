@@ -126,13 +126,15 @@ alarm for them. This service times them itself.
 - **Changes:** EDS views of those lists, the registry's signals and inotify on the folder of the file. The lists
   are read again 3 s after a change, as a program writes the file before the task. Nothing polls; alarm times are
   timers, checked again every 30 s with the settings, so one that passed during sleep shows within that.
+- **A new UID:** a reminder made while EDS was offline gets the server's UID later. On each full reading of a list
+  that stores no repeat, `reminders_core::waiting::follow` moves what is kept to the new UID, as Listastic does.
 - **State:** `$XDG_STATE_HOME/cosmic-ext-alerts/kept` holds, for each list, the newest alarm shown, and the shown
   and snoozed reminders (and the shown reminders of EDS's, see above). EDS's formats for these are private, so
   Evolution does not see these reminders. As for other alarms: an alarm at or before the newest one shown of its list never fires, a list seen for the first time
   starts at local midnight, and an alarm missed while off is shown once unless the task was due before today.
   Snooze and dismiss are forgotten when the task is finished, removed or due at another time.
-- Cards, their actions and the `Snooze` and `Dismiss` calls are those of any task. Nothing is written to the file
-  or to a list. With Evolution chosen as the alerter these reminders do not show at all.
+- Cards, their actions and the `Snooze` and `Dismiss` calls are those of any task. Nothing is written to a list.
+  The service writes the file of kept fields, and `eds-extras.waiting` beside it, only through `waiting::follow`. With Evolution chosen as the alerter these reminders do not show at all.
 
 ## A signed-out account
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4 (2026-12-30)
+
+- The words of the notifications are ready for translation. English is the only language so far.
+- A Google reminder made while offline rings at its time even if Listastic was closed when you came back online.
+
 ## 0.1.3 (2026-12-30)
 
 - Security: an event in a shared calendar or an invitation could make the calendar service send a file of your
