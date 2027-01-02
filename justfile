@@ -35,6 +35,7 @@ test *args:
     unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS
     export CARGO_TARGET_DIR={{absolute_path(cargo-target-dir)}}
     cargo test --workspace {{args}}
+    for crate in contacts-core eds-contacts; do cargo test --manifest-path $crate/Cargo.toml {{args}}; done
 
 fmt:
     cargo fmt --check

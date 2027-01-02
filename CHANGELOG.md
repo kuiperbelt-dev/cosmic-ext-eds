@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0 (2027-01-01)
+
+- With sync connected in Listastic, the times, repeats and flags it keeps for your Google and Microsoft lists are
+  exchanged while its window is closed too: shortly after you log in, after a change, after sleep, and every 10 minutes.
+
 ## 0.1.4 (2026-12-30)
 
 - The words of the notifications are ready for translation. English is the only language so far.

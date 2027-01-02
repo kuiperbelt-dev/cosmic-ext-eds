@@ -136,6 +136,24 @@ alarm for them. This service times them itself.
 - Cards, their actions and the `Snooze` and `Dismiss` calls are those of any task. Nothing is written to a list.
   The service writes the file of kept fields, and `eds-extras.waiting` beside it, only through `waiting::follow`. With Evolution chosen as the alerter these reminders do not show at all.
 
+## Listastic's exchange with Google Drive (`src/sync_extras.rs`)
+
+Listastic exchanges the kept fields with a file in the person's Google Drive. So that it happens while its window is
+closed, this service runs `cosmic-ext-listastic --sync-extras`, which exchanges once and ends. It does not look for a
+window: each exchange holds a lock, so a run beside an open window waits its turn. The service itself has no network
+code, sign-in or keyring access.
+
+- **Only when connected:** `eds-extras-shared.json` is beside the extras. Without it nothing is started or logged.
+- **When:** 60 s after the service starts, 5 s after the extras changed, 5 s after a task list it follows changed (see
+  above), after sleep, and every 10 minutes. Changes close together are one run. Who alerts does not matter, but the lists are followed only while
+  this service does.
+- **Sleep** is seen at the 30 s check, as the boot clock having moved ahead of the monotonic clock.
+- **One at a time:** what happens during a run leads to one more after it. A run writes the extras itself, so a change
+  of the file counts only when its content differs from what the last run started with.
+- **Ending:** a program that is not installed is passed over. A run that fails is logged once until one succeeds, and
+  one still going after 4 minutes is stopped; that is longer than the program waits for EDS, and a run that waits for an
+  exchange of an open window counts from its start.
+
 ## A signed-out account
 
 The service follows the online accounts with `eds_calendar::health`. When one has needed a new sign-in

@@ -10,6 +10,8 @@ Evolution Data Server (EDS) is the part of a Linux desktop that keeps calendars 
 
 `cosmic-ext-alerts` shows the alerts of your calendars and task lists as COSMIC notifications, also when the apps are closed. You can snooze or dismiss them right there, and Evolution knows about it. A click opens the event in Calendar or the task in Listastic.
 
+If you connected sync in Listastic (Google Drive, Nextcloud or another WebDAV server), the service also has Listastic exchange what it keeps for your Google and Microsoft lists while its window is closed.
+
 On COSMIC it takes the place of Evolution's own reminders, so you don't get everything twice. On other desktops it does nothing.
 
 ## Install
@@ -46,7 +48,7 @@ It starts when you log in, or when one of the apps opens. After `sudo apt remove
 
 ## Privacy and files
 
-It doesn't collect anything and makes no network connections of its own. What it has shown and snoozed is in `~/.local/state/cosmic-ext-alerts/`.
+It doesn't collect anything and makes no network connections of its own. The exchange is done by Listastic, which the service starts only when you connected sync there. What it has shown and snoozed is in `~/.local/state/cosmic-ext-alerts/`.
 
 ## The shared code
 
